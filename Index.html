@@ -1,0 +1,528 @@
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, doc, deleteDoc, updateDoc, setLogLevel, query, where, getDocs, setDoc } from 'firebase/firestore';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
+
+const modalRoot = document.getElementById('modal-root') || document.body;
+
+// --- Modal Component for confirmation messages and alerts ---
+const Modal = ({ isOpen, title, message, onConfirm, onClose }) => {
+    if (!isOpen) return null;
+
+    return createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950 bg-opacity-70 backdrop-blur-sm p-4 animate-fadeIn">
+            <div className="bg-neutral-800 p-6 rounded-2xl shadow-2xl max-w-sm w-full mx-auto border border-neutral-700 animate-slideUp">
+                <h2 className="text-xl font-bold text-white mb-2">{title}</h2>
+                <p className="text-gray-300 mb-6">{message}</p>
+                <div className="flex justify-end space-x-2">
+                    <button
+                        onClick={onClose}
+                        className="px-4 py-2 bg-neutral-700 text-gray-300 rounded-xl hover:bg-neutral-600 transition-colors font-medium"
+                    >
+                        Cancel
+                    </button>
+                    <button
+                        onClick={onConfirm}
+                        className="px-4 py-2 bg-red-600 text-white rounded-xl hover:bg-red-700 transition-colors font-medium"
+                    >
+                        Confirm
+                    </button>
+                </div>
+            </div>
+        </div>,
+        modalRoot
+    );
+};
+
+// --- Main App Component ---
+const App = () => {
+    // --- Firebase and Auth State ---
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isLoading, setIsLoading] = useState(true);
+
+    // --- Recipe Data State ---
+    const [recipes, setRecipes] = useState([]);
+    const [searchTerm, setSearchTerm] = useState('');
+
+    // --- Recipe Book Title State ---
+    const [bookTitle, setBookTitle] = useState('My Recipe Book');
+    const [isTitleEditing, setIsTitleEditing] = useState(false);
+
+    // --- Form and UI State ---
+    const [isAddingRecipe, setIsAddingRecipe] = useState(false);
+    const [isViewingRecipe, setIsViewingRecipe] = useState(false);
+    const [isMenuOpen, setIsMenuOpen] = useState(false);
+    const [newRecipe, setNewRecipe] = useState({
+        name: '',
+        parts: [{ partName: '', ingredients: [{ ingredient: '', quantity: '', unit: '' }] }],
+        instructions: '',
+        image: '',
+        yield: '',
+        isFavorite: false,
+        category: ''
+    });
+    const [isEditMode, setIsEditMode] = useState(false);
+    const [currentRecipe, setCurrentRecipe] = useState(null);
+    const [currentRecipeId, setCurrentRecipeId] = useState(null);
+    const [originalRecipeData, setOriginalRecipeData] = useState(null);
+    const [imageUrlInput, setImageUrlInput] = useState(''); // New state for URL input
+
+    // --- Quantity Scaling State ---
+    const [scaledRecipe, setScaledRecipe] = useState(null);
+    const originalRecipeRef = useRef(null);
+    const [isYieldEditing, setIsYieldEditing] = useState(false);
+    originalYieldRef = useRef(null);
+
+    // --- Drag and Drop State ---
+    const dragItem = useRef(null);
+    const dragOverItem = useRef(null);
+    const dragItemClass = useRef('');
+
+    // --- Drag and Drop State for Parts ---
+    const dragPartItem = useRef(null);
+    const dragOverPartItem = useRef(null);
+
+    // --- Favorites Drag and Drop State ---
+    const [favoriteRecipes, setFavoriteRecipes] = useState([]);
+    const dragFavItem = useRef(null);
+    const dragOverFavItem = useRef(null);
+
+    // --- Category State ---
+    const [categories, setCategories] = useState([]);
+    const [selectedCategory, setSelectedCategory] = useState('All Recipes');
+    
+    // --- Cost Management State ---
+    const [isViewingCost, setIsViewingCost] = useState(false);
+    const [ingredientCosts, setIngredientCosts] = useState({});
+    const [uniqueIngredients, setUniqueIngredients] = useState([]);
+
+    // --- Nutritional Facts State ---
+    const [nutritionalFacts, setNutritionalFacts] = useState(null);
+
+    // --- Simple hardcoded units for the form ---
+    const units = {
+        metric: ['ml', 'l', 'mg', 'g', 'kg'],
+        imperial: ['tsp', 'tbsp', 'fl oz', 'cup', 'pt', 'qt', 'gal', 'oz', 'lb'],
+    };
+
+    // --- State for a confirmation modal ---
+    const [confirmModal, setConfirmModal] = useState({
+        isOpen: false,
+        title: '',
+        message: '',
+        onConfirm: () => {},
+    });
+
+    // --- Unit Conversion State & Data ---
+    const [unitConversionMenu, setUnitConversionMenu] = useState({
+        isOpen: false,
+        partIndex: null,
+        ingredientIndex: null,
+        top: 0,
+        left: 0,
+    });
+
+    const conversionFactors = {
+        // Volume conversions based on 1 cup = 236.588 ml
+        'ml': 1,
+        'l': 1000,
+        'tsp': 4.92892,
+        'tbsp': 14.7868,
+        'fl oz': 29.5735,
+        'cup': 236.588,
+        'pt': 473.176,
+        'qt': 946.353,
+        'gal': 3785.41,
+        // Weight conversions based on 1g = 0.035274 oz
+        'mg': 0.001,
+        'g': 1,
+        'kg': 1000,
+        'oz': 28.3495,
+        'lb': 453.592,
+    };
+
+    const convertUnit = (value, fromUnit, toUnit) => {
+        if (fromUnit === toUnit || !conversionFactors[fromUnit] || !conversionFactors[toUnit]) {
+            return value;
+        }
+
+        let baseValue = 0;
+        // Check if units are volume or weight based
+        const volumeUnits = ['ml', 'l', 'tsp', 'tbsp', 'fl oz', 'cup', 'pt', 'qt', 'gal'];
+        const weightUnits = ['mg', 'g', 'kg', 'oz', 'lb'];
+        const isVolume = volumeUnits.includes(fromUnit.toLowerCase()) && volumeUnits.includes(toUnit.toLowerCase());
+        const isWeight = weightUnits.includes(fromUnit.toLowerCase()) && weightUnits.includes(toUnit.toLowerCase());
+
+        if (!isVolume && !isWeight) {
+            console.error("Invalid units for conversion or mixed types:", fromUnit, toUnit);
+            return value; // Return original value if units are not compatible
+        }
+
+        // Convert to base unit (ml or g)
+        if (isVolume) {
+            baseValue = value * conversionFactors[fromUnit];
+            return baseValue / conversionFactors[toUnit];
+        } else { // isWeight
+            baseValue = value * conversionFactors[fromUnit];
+            return baseValue / conversionFactors[toUnit];
+        }
+    };
+
+
+    // --- Firebase Initialization and Auth Listener ---
+    useEffect(() => {
+        try {
+            setLogLevel('Debug');
+            const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+            const app = initializeApp(firebaseConfig);
+            const firestoreDb = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+
+            setDb(firestoreDb);
+            setAuth(firebaseAuth);
+
+            const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    const customToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+                    try {
+                        if (customToken) {
+                            await signInWithCustomToken(firebaseAuth, customToken);
+                        } else {
+                            await signInAnonymously(firebaseAuth);
+                        }
+                    } catch (error) {
+                        console.error("Firebase auth error:", error);
+                    }
+                }
+                setIsLoading(false);
+            });
+
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Failed to initialize Firebase:", error);
+            setIsLoading(false);
+        }
+    }, []);
+
+    // --- Firestore Data Listener ---
+    useEffect(() => {
+        if (!db || !userId) {
+            return;
+        }
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const recipesPath = `artifacts/${appId}/users/${userId}/recipes`;
+        const q = collection(db, recipesPath);
+
+        const unsubscribe = onSnapshot(q, (querySnapshot) => {
+            const recipeList = [];
+            const newCategories = new Set();
+            newCategories.add('All Recipes');
+            const newUniqueIngredients = new Set();
+
+            querySnapshot.forEach((doc) => {
+                const data = doc.data();
+                const recipe = {
+                    id: doc.id,
+                    ...data,
+                    parts: JSON.parse(data.parts || '[]'),
+                };
+                recipeList.push(recipe);
+                if (recipe.category) {
+                    newCategories.add(recipe.category);
+                }
+                recipe.parts.forEach(part => {
+                    part.ingredients.forEach(ingredient => {
+                        if (ingredient.ingredient) {
+                             newUniqueIngredients.add(ingredient.ingredient.toLowerCase().trim());
+                        }
+                    });
+                });
+            });
+
+            recipeList.sort((a, b) => (a.order || 0) - (b.order || 0));
+
+            setRecipes(recipeList);
+            setCategories(Array.from(newCategories));
+            setUniqueIngredients(Array.from(newUniqueIngredients).sort());
+        }, (error) => {
+            console.error("Failed to fetch recipes:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId]);
+    
+    // New: Firestore Listener for Ingredient Costs ---
+    useEffect(() => {
+        if (!db || !userId) {
+            return;
+        }
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const costsPath = `artifacts/${appId}/users/${userId}/costs`;
+        const q = collection(db, costsPath);
+
+        const unsubscribe = onSnapshot(q, (querySnapshot) => {
+            const costs = {};
+            querySnapshot.forEach(doc => {
+                costs[doc.id] = doc.data().price;
+            });
+            setIngredientCosts(costs);
+        }, (error) => {
+            console.error("Failed to fetch ingredient costs:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId]);
+
+    // --- Recipe Book Title Listener ---
+    useEffect(() => {
+        if (!db || !userId) {
+            return;
+        }
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const docRef = doc(db, `artifacts/${appId}/users/${userId}/metadata/bookTitle`);
+
+        const unsubscribe = onSnapshot(docRef, (documentSnapshot) => {
+            if (documentSnapshot.exists()) {
+                setBookTitle(documentSnapshot.data().title);
+            }
+        }, (error) => {
+            console.error("Failed to fetch book title:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId]);
+
+    // --- Form Handlers ---
+    const handleInputChange = (e, index, subIndex, type) => {
+        const { name, value } = e.target;
+        const list = { ...newRecipe };
+
+        if (type === 'part') {
+            list.parts[index][name] = value;
+        } else if (type === 'ingredient') {
+            list.parts[index].ingredients[subIndex][name] = value;
+        } else {
+            list[name] = value;
+        }
+        setNewRecipe(list);
+    };
+
+    const handleImageUpload = (e) => {
+        const file = e.target.files[0];
+        if (file) {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+                setNewRecipe(prev => ({ ...prev, image: reader.result }));
+                setImageUrlInput(''); // Clear URL input if a file is uploaded
+            };
+            reader.readAsDataURL(file);
+        }
+    };
+
+    const handleImageUrlChange = (e) => {
+        setImageUrlInput(e.target.value);
+        if (e.target.value) {
+            setNewRecipe(prev => ({ ...prev, image: e.target.value }));
+        } else {
+            setNewRecipe(prev => ({ ...prev, image: '' }));
+        }
+    };
+
+
+    const handleAddPart = () => {
+        setNewRecipe(prev => ({
+            ...prev,
+            parts: [...prev.parts, { partName: '', ingredients: [{ ingredient: '', quantity: '', unit: '' }] }]
+        }));
+    };
+
+    const handleRemovePart = (index) => {
+        const list = { ...newRecipe };
+        list.parts.splice(index, 1);
+        setNewRecipe(list);
+    };
+
+    const handleAddIngredient = (partIndex) => {
+        const list = { ...newRecipe };
+        list.parts[partIndex].ingredients.push({ ingredient: '', quantity: '', unit: '' });
+        setNewRecipe(list);
+    };
+
+    const handleRemoveIngredient = (partIndex, ingredientIndex) => {
+        const list = { ...newRecipe };
+        list.parts[partIndex].ingredients.splice(ingredientIndex, 1);
+        setNewRecipe(list);
+    };
+
+    const handleOpenAdd = () => {
+        setIsAddingRecipe(true);
+        setIsEditMode(false);
+        setIsViewingRecipe(false);
+        setIsViewingCost(false);
+        setNewRecipe({
+            name: '',
+            parts: [{ partName: '', ingredients: [{ ingredient: '', quantity: '', unit: '' }] }],
+            instructions: '',
+            image: '',
+            yield: '',
+            isFavorite: false,
+            category: ''
+        });
+        setImageUrlInput('');
+    };
+    
+    // New: Open cost management view
+    const handleOpenCostManagement = () => {
+      setIsAddingRecipe(false);
+      setIsViewingRecipe(false);
+      setIsViewingCost(true);
+      setIsMenuOpen(false);
+    };
+    
+    // New: Close cost management view
+    const handleCloseCostManagement = () => {
+      setIsViewingCost(false);
+    };
+
+    const handleCloseView = () => {
+        setIsAddingRecipe(false);
+        setIsEditMode(false);
+        setIsViewingRecipe(false);
+        setCurrentRecipe(null);
+        setScaledRecipe(null);
+        setNutritionalFacts(null);
+        originalRecipeRef.current = null;
+        originalYieldRef.current = null;
+        setIsYieldEditing(false); // Reset yield editing state
+    };
+
+    const handleSaveRecipe = async (e) => {
+        e.preventDefault();
+        if (!db || !userId) {
+            console.error("Firestore not initialized or user not logged in.");
+            return;
+        }
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const recipesPath = `artifacts/${appId}/users/${userId}/recipes`;
+        const recipeToSave = {
+            ...newRecipe,
+            parts: JSON.stringify(newRecipe.parts),
+            order: isEditMode ? originalRecipeData.order : recipes.length,
+        };
+
+        try {
+            if (isEditMode) {
+                const docRef = doc(db, recipesPath, currentRecipeId);
+                await updateDoc(docRef, recipeToSave);
+            } else {
+                await addDoc(collection(db, recipesPath), recipeToSave);
+            }
+            handleCloseView();
+        } catch (e) {
+            console.error("Error adding/updating document: ", e);
+        }
+    };
+
+    const handleEditRecipe = (recipe) => {
+        setIsEditMode(true);
+        setIsAddingRecipe(true);
+        setIsViewingRecipe(false);
+        setIsViewingCost(false);
+        setCurrentRecipeId(recipe.id);
+        setOriginalRecipeData(recipe);
+        setNewRecipe({
+            ...recipe,
+            parts: recipe.parts,
+        });
+        // Set image URL input field if the image is a URL
+        if (recipe.image && (recipe.image.startsWith('http') || recipe.image.startsWith('data:'))) {
+            setImageUrlInput(recipe.image);
+        } else {
+            setImageUrlInput('');
+        }
+    };
+
+    // --- New: Mock nutritional data for ingredients (per 100g) ---
+    const mockIngredientNutritionalData = {
+        'chicken breast': { calories: 165, protein: 31, fat: 3.6, carbs: 0, sugar: 0, fiber: 0 },
+        'flour': { calories: 364, protein: 10, fat: 1, carbs: 76, sugar: 0.3, fiber: 2.7 },
+        'egg': { calories: 155, protein: 13, fat: 11, carbs: 1.1, sugar: 1.1, fiber: 0 },
+        'sugar': { calories: 387, protein: 0, fat: 0, carbs: 100, sugar: 100, fiber: 0 },
+        'butter': { calories: 717, protein: 0.85, fat: 81, carbs: 0.1, sugar: 0.1, fiber: 0 },
+        'milk': { calories: 42, protein: 3.4, fat: 1, carbs: 5, sugar: 5, fiber: 0 },
+        'tomato': { calories: 18, protein: 0.9, fat: 0.2, carbs: 3.9, sugar: 2.6, fiber: 1.2 },
+        'onion': { calories: 40, protein: 1.1, fat: 0.1, carbs: 9.3, sugar: 4.2, fiber: 1.7 },
+        'garlic': { calories: 149, protein: 6.4, fat: 0.5, carbs: 33.1, sugar: 1, fiber: 2.1 },
+        'salt': { calories: 0, protein: 0, fat: 0, carbs: 0, sugar: 0, fiber: 0 },
+        'black pepper': { calories: 251, protein: 10.4, fat: 3.3, carbs: 64.8, sugar: 0.6, fiber: 25.3 },
+        'pasta': { calories: 131, protein: 5, fat: 1, carbs: 25, sugar: 0.5, fiber: 2 },
+        'beef': { calories: 250, protein: 26, fat: 15, carbs: 0, sugar: 0, fiber: 0 },
+        'carrots': { calories: 41, protein: 0.9, fat: 0.2, carbs: 9.6, sugar: 4.7, fiber: 2.8 },
+        'celery': { calories: 16, protein: 0.7, fat: 0.2, carbs: 3, sugar: 1.3, fiber: 1.6 },
+        'olive oil': { calories: 884, protein: 0, fat: 100, carbs: 0, sugar: 0, fiber: 0 },
+    };
+    
+    // --- New: Calculate nutrition based on ingredient list ---
+    const calculateNutritionFromIngredients = (recipeParts) => {
+        let totalNutrition = {
+            calories: 0,
+            protein: 0,
+            fat: 0,
+            carbs: 0,
+            sugar: 0,
+            fiber: 0,
+        };
+
+        const convertedParts = Array.isArray(recipeParts) ? recipeParts : JSON.parse(recipeParts);
+
+        if (!convertedParts || convertedParts.length === 0) {
+            return totalNutrition;
+        }
+        
+        // This is a simplified calculation. It assumes all quantities are in grams for simplicity.
+        // A real-world app would need a robust unit conversion system.
+        convertedParts.forEach(part => {
+            if (part.ingredients) {
+                part.ingredients.forEach(ingredient => {
+                    const ingredientName = ingredient.ingredient.toLowerCase().trim();
+                    const quantity = parseFloat(ingredient.quantity);
+                    if (mockIngredientNutritionalData[ingredientName] && !isNaN(quantity)) {
+                        const nutritionData = mockIngredientNutritionalData[ingredientName];
+                        // Scale the nutrition values by the quantity, assuming mock data is per 100g
+                        const scalingFactor = quantity / 100;
+                        for (const key in totalNutrition) {
+                            if (nutritionData[key] !== undefined) {
+                                totalNutrition[key] += nutritionData[key] * scalingFactor;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Round all values to 1 decimal place
+        for (const key in totalNutrition) {
+            totalNutrition[key] = Math.round(totalNutrition[key] * 10) / 10;
+        }
+
+        return totalNutrition;
+    };
+
+
+    const handleViewRecipe = (recipe) => {
+        setIsViewingRecipe(true);
+        setIsAddingRecipe(false);
+        setIsEditMode(false);
+        setIsViewingCost(false);
+        setCurrentRecipe(recipe);
+        // Initialize the scaled recipe state and store the original in a ref
+        setScaledRecipe(JSON.parse(JSON.stringify(recipe.parts)));
+    
